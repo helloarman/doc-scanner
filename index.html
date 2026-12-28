@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>DocScanner</title>
+  <meta name="description" content="Turn photos of book pages and sheets into a clean, scanned PDF.">
+  <meta name="theme-color" content="#17352f">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2317352f'/%3E%3Cpath d='M10 7h12v18H10z' fill='%23fff'/%3E%3Cpath d='M6 11V5h6M26 21v6h-6' fill='none' stroke='%23f4bd3a' stroke-width='2.5'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <svg class="sprite" aria-hidden="true">
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 8h3.5L9 5.5h6L16.5 8H20v11H4z"/><circle cx="12" cy="13" r="3.4"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24"><path d="M14.5 5.5 8 12l6.5 6.5"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="M9.5 5.5 16 12l-6.5 6.5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 7V4.5h4V7M7 7l.8 12.5h8.4L17 7"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-rotl" viewBox="0 0 24 24"><path d="M5 4.5V10h5.5M5.6 10A7.5 7.5 0 1 1 5 14.5"/></symbol>
+    <symbol id="i-rotr" viewBox="0 0 24 24"><path d="M19 4.5V10h-5.5M18.4 10A7.5 7.5 0 1 0 19 14.5"/></symbol>
+  </svg>
+
+  <header class="topbar">
+    <h1>DocScanner</h1>
+    <p id="count" class="count" hidden></p>
+    <button id="clearAll" class="btn btn-quiet" type="button" hidden>Clear all</button>
+  </header>
+
+  <main id="app" class="app is-empty">
+    <section class="mat" aria-label="Pages">
+      <div id="empty" class="empty">
+        <div class="sheet" aria-hidden="true">
+          <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+          <b></b><b></b><b></b><b></b>
+        </div>
+        <h2>Turn page photos into a scanned PDF</h2>
+        <p>Add photos of a book or sheet. Each page is cropped, straightened and cleaned up for you.</p>
+        <div class="empty-actions">
+          <button class="btn btn-main" type="button" data-pick="files"><svg><use href="#i-plus"/></svg>Choose photos</button>
+          <button class="btn btn-mat touch-only" type="button" data-pick="camera"><svg><use href="#i-camera"/></svg>Take photo</button>
+        </div>
+        <p class="hint">Your photos stay on this device.</p>
+      </div>
+      <ol id="pages" class="pages"></ol>
+    </section>
+
+    <aside id="panel" class="panel" aria-label="PDF settings">
+      <div class="panel-head">
+        <h2>PDF settings</h2>
+        <button id="panelClose" class="icon-btn sheet-only" type="button" aria-label="Close PDF settings"><svg><use href="#i-close"/></svg></button>
+      </div>
+
+      <label class="field">File name
+        <input id="fileName" type="text" autocomplete="off" spellcheck="false" maxlength="100">
+      </label>
+      <label class="field">Effect on every page
+        <select id="allEffect"></select>
+      </label>
+      <div class="field-row">
+        <label class="field">Page size
+          <select id="pageSize">
+            <option value="a4">A4</option>
+            <option value="letter">Letter</option>
+            <option value="legal">Legal</option>
+            <option value="a5">A5</option>
+            <option value="fit">Same as scan</option>
+          </select>
+        </label>
+        <label class="field">Margin
+          <select id="margin">
+            <option value="0">None</option>
+            <option value="18">Small</option>
+            <option value="36">Wide</option>
+          </select>
+        </label>
+      </div>
+      <label class="field">Quality
+        <select id="quality">
+          <option value="small">Smaller file</option>
+          <option value="standard" selected>Standard</option>
+          <option value="high">Best for printing</option>
+        </select>
+      </label>
+
+      <button id="download" class="btn btn-main btn-wide" type="button">Download PDF</button>
+      <div id="exportState" class="export-state" role="status" hidden>
+        <progress id="exportBar" max="1" value="0"></progress>
+        <p id="exportText"></p>
+        <button id="share" class="btn btn-line btn-wide" type="button" hidden>Share PDF</button>
+      </div>
+    </aside>
+  </main>
+
+  <nav id="dock" class="dock" aria-label="Actions" hidden>
+    <button class="btn btn-line" type="button" data-pick="files"><svg><use href="#i-plus"/></svg>Add</button>
+    <button class="btn btn-line touch-only" type="button" data-pick="camera"><svg><use href="#i-camera"/></svg>Camera</button>
+    <button id="openPanel" class="btn btn-main" type="button">Make PDF</button>
+  </nav>
+  <div id="scrim" class="scrim" hidden></div>
+
+  <dialog id="editor" class="editor" aria-labelledby="edTitle">
+    <div class="ed-top">
+      <button id="edPrev" class="icon-btn" type="button" aria-label="Previous page"><svg><use href="#i-left"/></svg></button>
+      <h2 id="edTitle"></h2>
+      <button id="edNext" class="icon-btn" type="button" aria-label="Next page"><svg><use href="#i-right"/></svg></button>
+      <button id="edDone" class="btn btn-main" type="button">Done</button>
+    </div>
+
+    <div id="stage" class="stage">
+      <div id="frame" class="frame">
+        <canvas id="view"></canvas>
+        <svg id="outline" class="outline" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path id="shade" fill-rule="evenodd"/><polygon id="quad"/></svg>
+        <button class="corner" type="button" aria-label="Top left corner. Use arrow keys to move."></button>
+        <button class="corner" type="button" aria-label="Top right corner. Use arrow keys to move."></button>
+        <button class="corner" type="button" aria-label="Bottom right corner. Use arrow keys to move."></button>
+        <button class="corner" type="button" aria-label="Bottom left corner. Use arrow keys to move."></button>
+        <button class="side" type="button" tabindex="-1" aria-hidden="true"></button>
+        <button class="side" type="button" tabindex="-1" aria-hidden="true"></button>
+        <button class="side" type="button" tabindex="-1" aria-hidden="true"></button>
+        <button class="side" type="button" tabindex="-1" aria-hidden="true"></button>
+      </div>
+      <canvas id="loupe" class="loupe" width="280" height="280" hidden></canvas>
+      <div class="zoom" role="group" aria-label="Zoom">
+        <button id="zoomOut" type="button" aria-label="Zoom out"><svg><use href="#i-minus"/></svg></button>
+        <button id="zoomFit" type="button" aria-label="Reset zoom">100%</button>
+        <button id="zoomIn" type="button" aria-label="Zoom in"><svg><use href="#i-plus"/></svg></button>
+      </div>
+    </div>
+
+    <div class="tools">
+      <div class="tabs" role="tablist" aria-label="Editing tools">
+        <button id="tab-effect" role="tab" type="button" aria-controls="pane-effect">Effect</button>
+        <button id="tab-crop" role="tab" type="button" aria-controls="pane-crop">Crop</button>
+        <button id="tab-adjust" role="tab" type="button" aria-controls="pane-adjust">Adjust</button>
+      </div>
+
+      <div id="pane-effect" class="pane" role="tabpanel" aria-labelledby="tab-effect">
+        <div id="effects" class="effects"></div>
+        <button id="applyAll" class="btn btn-line" type="button">Use this look on all pages</button>
+      </div>
+
+      <div id="pane-crop" class="pane" role="tabpanel" aria-labelledby="tab-crop">
+        <p id="cropNote" class="pane-note" role="status"></p>
+        <div class="btn-grid btn-pairs">
+          <button id="cropPoint" class="btn btn-line" type="button">Tap 4 corners</button>
+          <button id="cropAuto" class="btn btn-line" type="button">Find edges</button>
+          <button id="cropFull" class="btn btn-line" type="button">Whole photo</button>
+          <button id="cropSplit" class="btn btn-line" type="button">Split book</button>
+        </div>
+        <button id="cropApply" class="btn btn-main btn-wide" type="button">Scan this area</button>
+      </div>
+
+      <div id="pane-adjust" class="pane" role="tabpanel" aria-labelledby="tab-adjust">
+        <label class="slider">Brightness <output id="brightnessOut">0</output>
+          <input id="brightness" type="range" min="-100" max="100" value="0">
+        </label>
+        <label class="slider">Contrast <output id="contrastOut">0</output>
+          <input id="contrast" type="range" min="-100" max="100" value="0">
+        </label>
+        <div class="btn-grid">
+          <button id="rotL" class="btn btn-line" type="button"><svg><use href="#i-rotl"/></svg>Left</button>
+          <button id="rotR" class="btn btn-line" type="button"><svg><use href="#i-rotr"/></svg>Right</button>
+          <button id="adjustReset" class="btn btn-line" type="button">Reset</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" popover="manual"><span id="toastText"></span><button id="toastAction" type="button" hidden></button></div>
+  <div id="drop" class="drop" hidden>Drop photos to add pages</div>
+
+  <input id="pickFiles" type="file" accept="image/*" multiple hidden>
+  <input id="pickCamera" type="file" accept="image/*" capture="environment" hidden>
+
+  <noscript>DocScanner needs JavaScript to process your photos.</noscript>
+  <script src="js/imaging.js"></script>
+  <script src="js/pdf.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
