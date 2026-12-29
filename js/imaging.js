@@ -1,7 +1,8 @@
-/* Image work: loading, page-edge detection, perspective correction, scan effects.
+/* Image work: loading, perspective correction, scan effects.
    Corners are always [TL, TR, BR, BL] as fractions (0..1) of the source photo. */
 const Imaging = (() => {
   const SOURCE_MAX = 2600; // longest side kept from an uploaded photo
+  const DETECT_MAX = 1200; // enough detail to place edges precisely
 
   const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
   const fullFrame = () => [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
@@ -49,205 +50,23 @@ const Imaging = (() => {
   /* Shrink a photo once so that many pages fit in memory. */
   async function importPhoto(file) {
     const canvas = await toCanvas(file, SOURCE_MAX);
-    return { blob: await toJpeg(canvas, 0.92), corners: detectPage(canvas) };
+    const { corners, sure } = detectPage(canvas);
+    return { blob: await toJpeg(canvas, 0.92), corners, check: !sure };
   }
 
   /* ---------- Page-edge detection ---------- */
 
+  /* -> { corners, found, sure }. Corners are the whole photo when not found. */
   function detectPage(source) {
-    const scale = 320 / Math.max(source.width, source.height);
-    const small = makeCanvas(source.width * scale, source.height * scale);
-    const ctx = context(small);
+    const scale = Math.min(1, DETECT_MAX / Math.max(source.width, source.height));
+    const copy = makeCanvas(source.width * scale, source.height * scale);
+    const ctx = context(copy);
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(source, 0, 0, small.width, small.height);
-    const w = small.width, h = small.height, n = w * h;
-    const px = ctx.getImageData(0, 0, w, h).data;
-
-    // min(R,G,B) keeps white paper bright but pushes coloured desks down.
-    let map = new Float32Array(n);
-    for (let i = 0; i < n; i++) map[i] = Math.min(px[i * 4], px[i * 4 + 1], px[i * 4 + 2]);
-    map = boxBlur(map, w, h, 1);
-
-    const base = otsu(map);
-    let best = null;
-    for (const offset of [0, -18, 18, 34]) {
-      const found = quadAtThreshold(map, w, h, base + offset);
-      if (found && (!best || found.score > best.score)) best = found;
-    }
-    if (!best || best.area > 0.95 * n) return fullFrame();
-    return best.quad.map((p) => ({ x: clamp(p.x / w, 0, 1), y: clamp(p.y / h, 0, 1) }));
-  }
-
-  function otsu(map) {
-    const hist = new Uint32Array(256);
-    for (const v of map) hist[v | 0]++;
-    let sum = 0;
-    for (let i = 0; i < 256; i++) sum += i * hist[i];
-    let below = 0, sumBelow = 0, bestVar = -1, threshold = 127;
-    for (let t = 0; t < 256; t++) {
-      below += hist[t];
-      sumBelow += t * hist[t];
-      const above = map.length - below;
-      if (!below || !above) continue;
-      const diff = sumBelow / below - (sum - sumBelow) / above;
-      const variance = below * above * diff * diff;
-      if (variance > bestVar) { bestVar = variance; threshold = t; }
-    }
-    return threshold;
-  }
-
-  /* Largest bright region -> convex hull -> biggest four-sided shape inside it.
-     Rejected when that shape doesn't really look like a sheet of paper. */
-  function quadAtThreshold(map, w, h, threshold) {
-    const n = w * h;
-    const label = new Int32Array(n);
-    const stack = new Int32Array(n);
-    let next = 0, bestLabel = 0, bestSize = 0;
-    for (let start = 0; start < n; start++) {
-      if (label[start] || map[start] <= threshold) continue;
-      label[start] = ++next;
-      let top = 0, size = 0;
-      stack[top++] = start;
-      while (top) {
-        const i = stack[--top], x = i % w;
-        size++;
-        if (x > 0 && !label[i - 1] && map[i - 1] > threshold) { label[i - 1] = next; stack[top++] = i - 1; }
-        if (x < w - 1 && !label[i + 1] && map[i + 1] > threshold) { label[i + 1] = next; stack[top++] = i + 1; }
-        if (i >= w && !label[i - w] && map[i - w] > threshold) { label[i - w] = next; stack[top++] = i - w; }
-        if (i < n - w && !label[i + w] && map[i + w] > threshold) { label[i + w] = next; stack[top++] = i + w; }
-      }
-      if (size > bestSize) { bestSize = size; bestLabel = next; }
-    }
-    if (bestSize < 0.12 * n) return null;
-
-    const points = [], edges = [];
-    for (let y = 0; y < h; y++) {
-      let left = -1, right = -1;
-      for (let x = 0; x < w; x++) {
-        if (label[y * w + x] === bestLabel) { if (left < 0) left = x; right = x; }
-      }
-      if (left >= 0) {
-        points.push({ x: left, y }, { x: right + 1, y }, { x: left, y: y + 1 }, { x: right + 1, y: y + 1 });
-        edges.push({ x: left, y: y + 0.5 }, { x: right + 1, y: y + 0.5 });
-      }
-    }
-    for (let x = 0; x < w; x++) {
-      let top = -1, bottom = -1;
-      for (let y = 0; y < h; y++) {
-        if (label[y * w + x] === bestLabel) { if (top < 0) top = y; bottom = y; }
-      }
-      if (top >= 0) edges.push({ x: x + 0.5, y: top }, { x: x + 0.5, y: bottom + 1 });
-    }
-    const hull = convexHull(points);
-    const hullArea = polygonArea(hull);
-    const quad = largestQuad(simplify(hull, 28));
-    if (!quad) return null;
-    const area = polygonArea(quad);
-    const squareness = area / hullArea, solidity = bestSize / hullArea;
-    if (area < 0.15 * n || squareness < 0.9 || solidity < 0.6) return null;
-    return { quad: refineQuad(orderCorners(quad), edges, w, h), area, score: squareness + solidity * 0.5 };
-  }
-
-  /* The hull touches the outermost specks, so its corners sit slightly outside
-     the paper. Fit a line along each side instead and use where they meet. */
-  function refineQuad(quad, edges, w, h) {
-    const near = Math.max(w, h) * 0.02;
-    const lines = quad.map((a, i) => {
-      const b = quad[(i + 1) % 4];
-      const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-      const ux = (b.x - a.x) / len, uy = (b.y - a.y) / len;
-      let pts = [];
-      for (const p of edges) {
-        const along = (p.x - a.x) * ux + (p.y - a.y) * uy;
-        const off = (p.y - a.y) * ux - (p.x - a.x) * uy; // positive = towards the inside
-        if (along > len * 0.06 && along < len * 0.94 && Math.abs(off) < near) pts.push([along, off]);
-      }
-      let slope = 0, base = 0;
-      for (let round = 0; round < 3 && pts.length > 12; round++) {
-        const mx = pts.reduce((s, p) => s + p[0], 0) / pts.length;
-        const my = pts.reduce((s, p) => s + p[1], 0) / pts.length;
-        let xy = 0, xx = 0;
-        for (const p of pts) { xy += (p[0] - mx) * (p[1] - my); xx += (p[0] - mx) ** 2; }
-        slope = xx ? xy / xx : 0;
-        base = my - slope * mx;
-        pts = pts.filter((p) => Math.abs(p[1] - base - slope * p[0]) < near / (3 + round * 2));
-      }
-      base += 1.7; // step just inside the paper
-      return { x: a.x - uy * base, y: a.y + ux * base, dx: ux - uy * slope, dy: uy + ux * slope };
-    });
-    const refined = quad.map((corner, i) => {
-      const m = lines[(i + 3) % 4], n = lines[i];
-      const den = m.dx * n.dy - m.dy * n.dx;
-      if (Math.abs(den) < 0.1) return corner;
-      const t = ((n.x - m.x) * n.dy - (n.y - m.y) * n.dx) / den;
-      const p = { x: m.x + m.dx * t, y: m.y + m.dy * t };
-      return Math.hypot(p.x - corner.x, p.y - corner.y) < near * 3 ? p : corner;
-    });
-    return isConvex(refined) ? refined : quad;
+    ctx.drawImage(source, 0, 0, copy.width, copy.height);
+    return EdgeFinder.find(ctx.getImageData(0, 0, copy.width, copy.height));
   }
 
   const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-
-  function convexHull(points) {
-    const sorted = points.slice().sort((a, b) => a.x - b.x || a.y - b.y);
-    const half = (list) => {
-      const out = [];
-      for (const p of list) {
-        while (out.length > 1 && cross(out[out.length - 2], out[out.length - 1], p) <= 0) out.pop();
-        out.push(p);
-      }
-      out.pop();
-      return out;
-    };
-    return half(sorted).concat(half(sorted.reverse()));
-  }
-
-  function polygonArea(p) {
-    let sum = 0;
-    for (let i = 0; i < p.length; i++) {
-      const q = p[(i + 1) % p.length];
-      sum += p[i].x * q.y - q.x * p[i].y;
-    }
-    return Math.abs(sum) / 2;
-  }
-
-  /* Drop the hull points that matter least until only `max` are left. */
-  function simplify(hull, max) {
-    const p = hull.slice();
-    while (p.length > max) {
-      let least = Infinity, at = 0;
-      for (let i = 0; i < p.length; i++) {
-        const a = Math.abs(cross(p[(i + p.length - 1) % p.length], p[i], p[(i + 1) % p.length]));
-        if (a < least) { least = a; at = i; }
-      }
-      p.splice(at, 1);
-    }
-    return p;
-  }
-
-  function largestQuad(p) {
-    const n = p.length;
-    let best = null, bestArea = 0;
-    for (let a = 0; a < n - 3; a++)
-      for (let b = a + 1; b < n - 2; b++)
-        for (let c = b + 1; c < n - 1; c++) {
-          const abc = Math.abs(cross(p[a], p[b], p[c]));
-          for (let d = c + 1; d < n; d++) {
-            const area = abc + Math.abs(cross(p[a], p[c], p[d]));
-            if (area > bestArea) { bestArea = area; best = [p[a], p[b], p[c], p[d]]; }
-          }
-        }
-    return best;
-  }
-
-  function orderCorners(quad) {
-    const cx = quad.reduce((s, p) => s + p.x, 0) / 4;
-    const cy = quad.reduce((s, p) => s + p.y, 0) / 4;
-    const q = quad.slice().sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
-    let first = 0;
-    q.forEach((p, i) => { if (p.x + p.y < q[first].x + q[first].y) first = i; });
-    return [0, 1, 2, 3].map((i) => q[(first + i) % 4]);
-  }
 
   function isConvex(q) {
     return [0, 1, 2, 3].every((i) => cross(q[i], q[(i + 1) % 4], q[(i + 2) % 4]) > 0.0005);
@@ -446,5 +265,5 @@ const Imaging = (() => {
     return applyEffect(rotate(flatten(source, page.corners, maxSide), page.rotation), page);
   }
 
-  return { clamp, fullFrame, makeCanvas, toJpeg, toCanvas, importPhoto, detectPage, orderCorners, isConvex, flatten, rotate, applyEffect, renderPage };
+  return { clamp, fullFrame, makeCanvas, toJpeg, toCanvas, importPhoto, detectPage, isConvex, flatten, rotate, applyEffect, renderPage };
 })();

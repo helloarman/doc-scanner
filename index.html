@@ -20,15 +20,19 @@
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="i-rotl" viewBox="0 0 24 24"><path d="M5 4.5V10h5.5M5.6 10A7.5 7.5 0 1 1 5 14.5"/></symbol>
     <symbol id="i-rotr" viewBox="0 0 24 24"><path d="M19 4.5V10h-5.5M18.4 10A7.5 7.5 0 1 0 19 14.5"/></symbol>
+    <symbol id="i-swap" viewBox="0 0 24 24"><path d="M8 4v15M4 8l4-4 4 4M16 20V5M12 16l4 4 4-4"/></symbol>
   </svg>
 
   <header class="topbar">
-    <h1>DocScanner</h1>
-    <p id="count" class="count" hidden></p>
-    <button id="clearAll" class="btn btn-quiet" type="button" hidden>Clear all</button>
+    <button id="goHome" class="icon-btn" type="button" aria-label="All scans" hidden><svg><use href="#i-left"/></svg></button>
+    <div class="topbar-text">
+      <h1 id="title">DocScanner</h1>
+      <p class="count"><span id="count"></span><span id="saveState" class="save-state" role="status"></span></p>
+    </div>
+    <button id="deleteScan" class="btn btn-quiet" type="button" hidden>Delete scan</button>
   </header>
 
-  <main id="app" class="app is-empty">
+  <main id="app" class="app is-loading">
     <section class="mat" aria-label="Pages">
       <div id="empty" class="empty">
         <div class="sheet" aria-hidden="true">
@@ -41,7 +45,16 @@
           <button class="btn btn-main" type="button" data-pick="files"><svg><use href="#i-plus"/></svg>Choose photos</button>
           <button class="btn btn-mat touch-only" type="button" data-pick="camera"><svg><use href="#i-camera"/></svg>Take photo</button>
         </div>
-        <p class="hint">Your photos stay on this device.</p>
+        <p id="emptyHint" class="hint">Scans are saved on this device only. Nothing is uploaded.</p>
+      </div>
+      <section id="saved" class="saved" aria-labelledby="savedTitle" hidden>
+        <h2 id="savedTitle">Your scans</h2>
+        <ol id="scans" class="scans"></ol>
+        <p id="usage" class="hint"></p>
+      </section>
+      <div id="orderBar" class="order-bar" hidden>
+        <button id="reverse" class="btn btn-mat" type="button"><svg><use href="#i-swap"/></svg>Reverse order</button>
+        <p class="hint">Drag a page to move it anywhere.<span class="touch-only"> Hold it first.</span></p>
       </div>
       <ol id="pages" class="pages"></ol>
     </section>
@@ -94,7 +107,7 @@
   </main>
 
   <nav id="dock" class="dock" aria-label="Actions" hidden>
-    <button class="btn btn-line" type="button" data-pick="files"><svg><use href="#i-plus"/></svg>Add</button>
+    <button class="btn btn-line" type="button" data-pick="files"><svg><use href="#i-plus"/></svg><span id="addLabel">Add</span></button>
     <button class="btn btn-line touch-only" type="button" data-pick="camera"><svg><use href="#i-camera"/></svg>Camera</button>
     <button id="openPanel" class="btn btn-main" type="button">Make PDF</button>
   </nav>
@@ -145,7 +158,7 @@
         <p id="cropNote" class="pane-note" role="status"></p>
         <div class="btn-grid btn-pairs">
           <button id="cropPoint" class="btn btn-line" type="button">Tap 4 corners</button>
-          <button id="cropAuto" class="btn btn-line" type="button">Find edges</button>
+          <button id="cropAuto" class="btn btn-line" type="button">Find edges again</button>
           <button id="cropFull" class="btn btn-line" type="button">Whole photo</button>
           <button id="cropSplit" class="btn btn-line" type="button">Split book</button>
         </div>
@@ -175,7 +188,9 @@
   <input id="pickCamera" type="file" accept="image/*" capture="environment" hidden>
 
   <noscript>DocScanner needs JavaScript to process your photos.</noscript>
+  <script src="js/edges.js"></script>
   <script src="js/imaging.js"></script>
+  <script src="js/store.js"></script>
   <script src="js/pdf.js"></script>
   <script src="js/app.js"></script>
 </body>

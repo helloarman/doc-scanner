@@ -21,13 +21,16 @@
   const MAX_ZOOM = 6;
   const ZOOM_BAR = 44; // strip under the photo kept clear for the zoom buttons
 
-  /* page: { id, blob, corners, rotation, filter, brightness, contrast, thumb } */
-  let pages = [];
-  let nextId = 1;
+  /* page: { id, photoId, blob, corners, check, rotation, filter, brightness, contrast, thumb, thumbBlob }
+     check: the edges were not found with confidence and nobody has looked yet. */
+  let scan = null; // the open scan, or null on the start screen
+  let pages = [];  // always scan.pages, or empty
+  let library = [];
+  let canStore = false;
   let defaultEffect = 'magic';
-  let importing = 0;
   let exporting = false;
   let lastPdf = null;
+  let edits = 0; // tells whether anything changed while a PDF was being made
 
   // Let the browser paint between heavy steps. (A timer, because animation
   // frames stop when the tab is in the background.)
@@ -35,25 +38,260 @@
 
   /* ---------- Toast ---------- */
 
-  let toastTimer;
-  function toast(text, action, onAction) {
+  /* onExpire runs when the action can no longer be used. */
+  let toastTimer, toastExpire = null;
+  function toast(text, action, onAction, onExpire) {
     const el = $('toast');
+    hideToast();
+    toastExpire = onExpire || null;
     $('toastText').textContent = text;
     $('toastAction').hidden = !action;
     $('toastAction').textContent = action || '';
-    $('toastAction').onclick = () => { hideToast(); onAction(); };
+    $('toastAction').onclick = () => { toastExpire = null; hideToast(); onAction(); };
     // Re-showing puts it above an open dialog.
-    if (el.showPopover) { if (el.matches(':popover-open')) el.hidePopover(); el.showPopover(); }
+    if (el.showPopover) el.showPopover();
     else el.hidden = false;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(hideToast, action ? 7000 : 4500);
   }
   function hideToast() {
-    const el = $('toast');
+    const el = $('toast'), expire = toastExpire;
+    clearTimeout(toastTimer);
+    toastExpire = null;
     if (!el.hidePopover) el.hidden = true;
     else if (el.matches(':popover-open')) el.hidePopover();
+    expire?.();
   }
   if (!$('toast').showPopover) $('toast').hidden = true;
+
+  /* ---------- Saving on this device ---------- */
+
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const live = new Map();  // scans left while photos were still being added
+  let undoable = [];       // ids that an Undo button can still bring back
+  const forget = (ids) => { undoable = undoable.filter((id) => !ids.includes(id)); };
+  const tidyUp = () => { if (canStore) Store.tidy(new Set(undoable)).catch(console.error); };
+
+  function pdfOutdated() {
+    lastPdf = null;
+    edits++;
+    if (!exporting) $('exportState').hidden = true;
+  }
+
+  /* The open scan was changed. */
+  function touch() {
+    pdfOutdated();
+    if (!scan) return;
+    scan.updated = Date.now();
+    saveSoon(scan);
+  }
+
+  function saveSoon(target) {
+    if (!canStore) return;
+    target.unsaved = true;
+    showSaveState();
+    clearTimeout(target.timer);
+    target.timer = setTimeout(() => saveNow(target), 400);
+  }
+
+  /* Saves run one after another. A failed save stays `unsaved`. */
+  function saveNow(target) {
+    clearTimeout(target.timer);
+    if (!canStore || !target.unsaved) return target.saving;
+    target.unsaved = false;
+    target.saving = Promise.resolve(target.saving).then(() => Store.save(target)).then(() => {
+      target.saveFailed = false;
+      if (!persistAsked) { persistAsked = true; navigator.storage?.persist?.().catch(() => {}); }
+    }, (err) => {
+      console.error(err);
+      target.unsaved = true;
+      if (!target.saveFailed) toast('This scan couldn’t be saved: the device may be out of space. Download the PDF now, or delete old scans.');
+      target.saveFailed = true;
+    }).then(showSaveState);
+    return target.saving;
+  }
+  let persistAsked = false; // ask the browser not to clear our data by itself
+
+  function showSaveState() {
+    const el = $('saveState');
+    el.classList.toggle('failed', Boolean(scan?.saveFailed));
+    el.textContent = !scan ? '' : !canStore ? 'Not saved in this browser'
+      : scan.saveFailed ? 'Not saved' : scan.unsaved ? 'Saving…' : scan.stored ? 'Saved' : '';
+  }
+
+  /* ---------- Start screen and moving between scans ---------- */
+
+  const hashOf = (id) => `#scan-${id}`;
+  const home = () => location.pathname + location.search;
+
+  function useScan(next) {
+    scan = next;
+    pages = next ? next.pages : [];
+    pdfOutdated();
+    $('fileName').value = next ? next.name : '';
+    showSaveState();
+    renderPages();
+  }
+
+  function newScan() {
+    const now = Date.now();
+    const today = `Scan ${new Date().toLocaleDateString('en-CA')}`;
+    let name = today;
+    for (let n = 2; library.some((s) => s.name === name); n++) name = `${today} (${n})`;
+    const next = { id: Store.newId(), name, created: now, updated: now,
+      pages: [], photos: new Set(), stored: false, importing: 0 };
+    if (canStore) history.pushState(null, '', hashOf(next.id));
+    visit++;
+    useScan(next);
+    return next;
+  }
+
+  /* Show the scan named in the address, or the start screen. */
+  let visit = 0; // a newer visit cancels one that is still loading
+  async function route() {
+    const id = location.hash.startsWith('#scan-') ? location.hash.slice(6) : '';
+    if (!canStore || (scan ? scan.id === id : false)) return;
+    const now = ++visit;
+    if (scan) {
+      const old = scan;
+      hideToast(); // its Undo belongs to the scan being closed
+      if ($('editor').open) $('editor').close();
+      await saveNow(old);
+      if (now !== visit) return;
+      if (old.unsaved) { // it exists only here: don't throw it away
+        history.pushState(null, '', hashOf(old.id));
+        toast('This scan isn’t saved yet. Download its PDF or free up space first.');
+        return;
+      }
+      if (old.importing) live.set(old.id, old);
+      else old.pages.forEach((p) => URL.revokeObjectURL(p.thumb));
+    }
+    let next = live.get(id) || null;
+    try {
+      if (id && !next) next = await Store.load(id);
+      if (now !== visit) return;
+      if (next) {
+        live.delete(id);
+        next.importing ||= 0;
+        for (const p of next.pages) if (p.thumbBlob) p.thumb = URL.createObjectURL(p.thumbBlob); else p.thumb ||= '';
+      } else {
+        library = await Store.list();
+        if (now !== visit) return;
+      }
+    } catch (err) {
+      console.error(err);
+      toast('Your saved scans couldn’t be read. Reload the page to try again.');
+      next = null;
+    }
+    if (id && !next) {
+      history.replaceState(null, '', home());
+      toast('That scan is no longer on this device.');
+    }
+    useScan(next);
+    if (next) next.pages.filter((p) => !p.thumb).forEach((p) => refreshThumb(p, true));
+    else renderLibrary();
+    window.scrollTo(0, 0);
+  }
+  window.addEventListener('popstate', route);
+
+  function goHome() {
+    history.pushState(null, '', home());
+    return route();
+  }
+  $('goHome').addEventListener('click', goHome);
+
+  async function refreshLibrary() {
+    const list = await Store.list();
+    if (scan) return;
+    library = list;
+    renderPages();
+    renderLibrary();
+  }
+
+  const shortDate = (date) => date.toLocaleDateString(undefined, { day: 'numeric', month: 'short',
+    year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
+
+  let covers = [];
+  function renderLibrary() {
+    covers.forEach((url) => URL.revokeObjectURL(url));
+    covers = [];
+    $('scans').replaceChildren(...library.map((s) => {
+      const item = document.createElement('li');
+      item.className = 'scan';
+      item.dataset.id = s.id;
+      item.innerHTML = `
+        <button class="scan-open" type="button" data-act="open">
+          <span class="scan-cover"><img alt="" hidden></span>
+          <span class="scan-name"></span><span class="scan-meta"></span>
+        </button>
+        <button class="icon-btn" type="button" data-act="delete">${icon('trash')}</button>`;
+      const name = s.name || 'Scan';
+      item.querySelector('.scan-name').textContent = name;
+      item.querySelector('.scan-meta').textContent = `${plural(s.count, 'page')}, ${shortDate(new Date(s.updated))}`;
+      item.querySelector('[data-act="delete"]').setAttribute('aria-label', `Delete ${name}`);
+      item.classList.toggle('stack', s.count > 1);
+      if (s.cover) {
+        covers.push(URL.createObjectURL(s.cover));
+        const img = item.querySelector('img');
+        img.src = covers.at(-1);
+        img.hidden = false;
+      }
+      return item;
+    }));
+    $('usage').textContent = 'Saved on this device only.';
+    navigator.storage?.estimate?.().then(({ usage }) => {
+      if (usage) $('usage').textContent = `Saved on this device only. Using ${formatSize(usage)}.`;
+    }).catch(() => {});
+  }
+
+  $('scans').addEventListener('click', (e) => {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    const id = e.target.closest('.scan')?.dataset.id;
+    if (act === 'open') { history.pushState(null, '', hashOf(id)); route(); }
+    if (act === 'delete') deleteScan(id, library.find((s) => s.id === id).name);
+  });
+
+  async function deleteScan(id, name) {
+    undoable.push(id);
+    try {
+      await Store.setDeleted(id, true);
+      await refreshLibrary();
+    } catch (err) {
+      console.error(err);
+      forget([id]);
+      toast('The scan couldn’t be deleted. Try again.');
+      return;
+    }
+    toast(`${name || 'Scan'} deleted.`, 'Undo', async () => {
+      await Store.setDeleted(id, false);
+      forget([id]);
+      refreshLibrary();
+    }, () => { forget([id]); tidyUp(); });
+  }
+
+  $('deleteScan').addEventListener('click', async () => {
+    const old = scan;
+    if (!canStore) {
+      useScan(null);
+      toast('Scan deleted.', 'Undo', () => useScan(old));
+      return;
+    }
+    // A scan that can't be saved can still be thrown away.
+    if (old.saveFailed) old.unsaved = false;
+    await goHome();
+    if (!scan) deleteScan(old.id, old.name);
+  });
+
+  async function start() {
+    canStore = await Store.open();
+    if (!canStore) {
+      $('emptyHint').textContent = 'This browser doesn’t allow saving, so download your PDF before closing the page.';
+      useScan(null);
+      return;
+    }
+    await Store.tidy(new Set()).catch(console.error);
+    await route();
+  }
 
   /* ---------- Adding photos ---------- */
 
@@ -63,36 +301,57 @@
       if (fileList.length) toast('Only image files can be added.');
       return;
     }
-    const failed = [];
-    importing += files.length;
-    refreshCount();
+    await ready;
+    const target = scan || newScan();
+    const failed = [], unsure = [];
+    target.importing += files.length;
+    renderPages();
     for (const file of files) {
       await breathe();
+      let page = null;
       try {
         const photo = await Imaging.importPhoto(file);
-        const page = { id: nextId++, ...photo, rotation: 0, filter: defaultEffect, brightness: 0, contrast: 0, thumb: '' };
-        pages.push(page);
-        renderPages();
-        refreshThumb(page);
+        page = { id: Store.newId(), photoId: Store.newId(), ...photo, rotation: 0, filter: defaultEffect, brightness: 0, contrast: 0, thumb: '' };
+        target.pages.push(page);
+        if (page.check) unsure.push(page);
       } catch {
         failed.push(file.name);
       }
-      importing--;
-      refreshCount();
+      target.importing--;
+      if (target === scan) {
+        renderPages();
+        if (page) refreshThumb(page);
+      } else {
+        target.updated = Date.now();
+        saveSoon(target); // the user went elsewhere; its previews are made when it is opened
+      }
+    }
+    if (target !== scan && !target.importing) {
+      await saveNow(target);
+      if (!target.unsaved) live.delete(target.id);
+      if (!scan) refreshLibrary();
+    }
+    if (target === scan && !pages.length && !target.importing) {
+      if (canStore) goHome(); else useScan(null);
     }
     if (failed.length) {
       toast(failed.length === 1
         ? `Couldn't open ${failed[0]}. Save it as JPG or PNG and try again.`
         : `Couldn't open ${failed.length} photos. Save them as JPG or PNG and try again.`);
+    } else if (unsure.length && target === scan) {
+      toast(`The edges on ${plural(unsure.length, 'page')} need a quick look.`, 'Check', () => {
+        const index = pages.findIndex((p) => p.check);
+        if (index >= 0) openEditor(index, 'crop');
+      });
     }
   }
 
   /* Thumbnails are drawn one at a time; a page queued twice is drawn once. */
   const queue = new Set();
   let draining = false;
-  async function refreshThumb(page) {
-    lastPdf = null;
-    $('exportState').hidden = !exporting;
+  async function refreshThumb(page, opening = false) {
+    page.thumbStale = true;
+    if (!opening) touch();
     queue.add(page);
     markBusy(page);
     if (draining) return;
@@ -106,6 +365,9 @@
         const blob = await Imaging.toJpeg(await Imaging.renderPage(p, THUMB_SIDE), 0.85);
         URL.revokeObjectURL(p.thumb);
         p.thumb = URL.createObjectURL(blob);
+        p.thumbBlob = blob;
+        p.thumbStale = queue.has(p);
+        if (pages.includes(p)) saveSoon(scan);
       } catch (err) {
         console.error(err);
       }
@@ -118,6 +380,7 @@
     const card = document.querySelector(`.page[data-id="${page.id}"]`);
     if (!card) return;
     card.classList.toggle('busy', queue.has(page) || !page.thumb);
+    card.querySelector('.page-check').hidden = !page.check;
     const img = card.querySelector('img');
     if (page.thumb && img.src !== page.thumb) img.src = page.thumb;
     img.hidden = !page.thumb;
@@ -133,15 +396,17 @@
     const focused = document.activeElement?.dataset?.act;
     const focusedId = document.activeElement?.closest?.('.page')?.dataset.id;
     $('pages').innerHTML = pages.map((p, i) => `
-      <li class="page" data-id="${p.id}" draggable="true">
+      <li class="page" data-id="${p.id}">
         <button class="page-open" type="button" data-act="open" aria-label="Edit page ${i + 1}"><img alt="" draggable="false" hidden></button>
+        <button class="page-check" type="button" data-act="check" aria-label="Check the edges of page ${i + 1}" hidden>Check edges</button>
         <div class="page-bar">
           <button class="icon-btn" type="button" data-act="back" aria-label="Move page ${i + 1} earlier" ${i ? '' : 'disabled'}>${icon('left')}</button>
           <span class="page-num">${i + 1}</span>
           <button class="icon-btn" type="button" data-act="forward" aria-label="Move page ${i + 1} later" ${i < pages.length - 1 ? '' : 'disabled'}>${icon('right')}</button>
           <button class="icon-btn" type="button" data-act="delete" aria-label="Delete page ${i + 1}">${icon('trash')}</button>
         </div>
-      </li>`).join('');
+      </li>`).join('')
+      + '<li class="page waiting" aria-hidden="true"><span class="page-open"></span></li>'.repeat(scan?.importing || 0);
     pages.forEach(markBusy);
     syncAllEffect();
     if (focused && focusedId) {
@@ -149,25 +414,33 @@
       const same = card?.querySelector(`[data-act="${focused}"]`);
       (same?.disabled ? card.querySelector('[data-act="open"]') : same)?.focus();
     }
-    $('empty').hidden = pages.length > 0;
-    $('app').classList.toggle('is-empty', !pages.length);
-    $('dock').hidden = !pages.length;
-    $('clearAll').hidden = !pages.length;
-    if (!pages.length) closePanel();
+    const home = !scan, empty = home ? !library.length : !pages.length && !scan.importing;
+    $('empty').hidden = !empty;
+    $('saved').hidden = !home || empty;
+    $('app').classList.remove('is-loading');
+    $('app').classList.toggle('is-empty', empty);
+    $('app').classList.toggle('is-home', home);
+    $('dock').hidden = empty;
+    $('orderBar').hidden = pages.length < 2;
+    $('openPanel').hidden = home;
+    $('addLabel').textContent = home ? 'New scan' : 'Add';
+    $('goHome').hidden = home || !canStore;
+    if (home || !pages.length) closePanel();
     refreshCount();
   }
 
   function refreshCount() {
-    const el = $('count');
-    el.hidden = !pages.length && !importing;
-    const total = `${pages.length} ${pages.length === 1 ? 'page' : 'pages'}`;
-    el.textContent = importing ? `Adding ${importing} more…` : total;
-    $('download').disabled = exporting || importing > 0 || !pages.length;
+    const count = pages.length, importing = scan?.importing || 0;
+    $('title').textContent = scan ? scan.name || 'Scan' : 'DocScanner';
+    document.title = scan ? `${scan.name || 'Scan'} – DocScanner` : 'DocScanner';
+    $('count').textContent = importing ? `Adding ${importing} more…` : count ? plural(count, 'page') : '';
+    $('download').disabled = exporting || importing > 0 || !count;
+    $('reverse').disabled = importing > 0;
+    $('deleteScan').hidden = !count || importing > 0;
   }
 
   function orderChanged() {
-    lastPdf = null;
-    if (!exporting) $('exportState').hidden = true;
+    touch();
     renderPages();
   }
 
@@ -179,62 +452,122 @@
 
   function deletePage(index) {
     const [page] = pages.splice(index, 1);
+    const ids = [page.id, page.photoId];
+    undoable.push(...ids);
     orderChanged();
     toast(`Page ${index + 1} deleted.`, 'Undo', () => {
+      forget(ids);
       pages.splice(Math.min(index, pages.length), 0, page);
       orderChanged();
       if (!page.thumb) refreshThumb(page);
-    });
+    }, () => { forget(ids); tidyUp(); });
   }
 
   $('pages').addEventListener('click', (e) => {
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (!act) return;
-    const index = pages.findIndex((p) => p.id === Number(e.target.closest('.page').dataset.id));
+    const index = pages.findIndex((p) => p.id === e.target.closest('.page').dataset.id);
     if (act === 'open') openEditor(index);
+    if (act === 'check') openEditor(index, 'crop');
     if (act === 'back') movePage(index, index - 1);
     if (act === 'forward') movePage(index, index + 1);
     if (act === 'delete') deletePage(index);
   });
 
-  $('clearAll').addEventListener('click', () => {
-    const removed = pages;
-    pages = [];
+  // For photos that were imported last page first. Pressing it again undoes it.
+  $('reverse').addEventListener('click', () => {
+    pages.reverse();
     orderChanged();
-    toast('All pages removed.', 'Undo', () => {
-      pages = removed.concat(pages);
-      orderChanged();
-      removed.filter((p) => !p.thumb).forEach(refreshThumb);
-    });
+    toast('Page order reversed.');
   });
 
-  // Drag to reorder (mouse); touch screens use the arrow buttons.
-  let dragId = null;
-  $('pages').addEventListener('dragstart', (e) => {
-    const card = e.target.closest?.('.page');
-    if (!card) return;
-    dragId = Number(card.dataset.id);
-    e.dataTransfer.effectAllowed = 'move';
-    e.dataTransfer.setData('text/plain', '');
+  /* Drag a page anywhere in the list. A mouse drags at once; a finger has to
+     hold the page for a moment, because moving it straight away scrolls. */
+  const HOLD = 300;
+  let drag = null; // { id, pointer, x, y, active, ghost, dx, dy, timer }
+  const cardOf = (id) => document.querySelector(`.page[data-id="${id}"]`);
+
+  $('pages').addEventListener('pointerdown', (e) => {
+    const card = e.target.closest('.page[data-id]');
+    if (!card || drag || e.button || pages.length < 2 || e.target.closest('.page-bar button, .page-check')) return;
+    drag = { id: card.dataset.id, pointer: e.pointerId, x: e.clientX, y: e.clientY, touch: e.pointerType !== 'mouse', active: false };
+    if (drag.touch) drag.timer = setTimeout(startDrag, HOLD);
+  });
+
+  function startDrag() {
+    const card = cardOf(drag.id), img = card?.querySelector('img');
+    if (!card) { endDrag(false); return; }
+    const box = (img.hidden ? card : img).getBoundingClientRect();
+    const ghost = img.hidden ? document.createElement('div') : img.cloneNode();
+    ghost.className = 'ghost';
+    Object.assign(ghost.style, { width: `${box.width}px`, height: `${box.height}px`, left: `${box.left}px`, top: `${box.top}px` });
+    document.body.append(ghost);
+    Object.assign(drag, { active: true, ghost, dx: box.left - drag.x, dy: box.top - drag.y });
+    $('pages').classList.add('sorting');
     card.classList.add('dragging');
+    if (drag.touch) navigator.vibrate?.(15);
+    drag.scroll = setInterval(scrollAtEdge, 16);
+  }
+
+  /* Open up the gap where the page would land. */
+  function placeDragged() {
+    const card = cardOf(drag.id);
+    if (!card) return;
+    card.classList.add('dragging');
+    drag.ghost.style.left = `${drag.x + drag.dx}px`;
+    drag.ghost.style.top = `${drag.y + drag.dy}px`;
+    const over = document.elementFromPoint(drag.x, drag.y)?.closest('.page[data-id]');
+    if (!over || over === card) return;
+    const later = card.compareDocumentPosition(over) & Node.DOCUMENT_POSITION_FOLLOWING;
+    if (later) over.after(card); else over.before(card);
+  }
+
+  function scrollAtEdge() {
+    const mat = document.querySelector('.mat');
+    const inner = mat.scrollHeight > mat.clientHeight + 1 && getComputedStyle(mat).overflowY === 'auto';
+    const top = 130, bottom = innerHeight - 130;
+    const by = drag.y < top ? (drag.y - top) / 8 : drag.y > bottom ? (drag.y - bottom) / 8 : 0;
+    if (!by) return;
+    (inner ? mat : window).scrollBy(0, clamp(by, -16, 16));
+    placeDragged();
+  }
+
+  function endDrag(keep) {
+    const { id, active, ghost, timer, scroll } = drag;
+    clearTimeout(timer);
+    clearInterval(scroll);
+    drag = null;
+    if (!active) return;
+    ghost.remove();
+    $('pages').classList.remove('sorting');
+    // Letting go also clicks the page: don't open the editor.
+    const swallow = (e) => { e.stopPropagation(); e.preventDefault(); };
+    window.addEventListener('click', swallow, { capture: true, once: true });
+    setTimeout(() => window.removeEventListener('click', swallow, true), 50);
+    const from = pages.findIndex((p) => p.id === id);
+    const to = [...document.querySelectorAll('.page[data-id]')].findIndex((c) => c.dataset.id === id);
+    if (keep && from >= 0 && to >= 0 && from !== to) movePage(from, to);
+    else renderPages();
+  }
+
+  window.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== drag?.pointer) return;
+    const moved = Math.hypot(e.clientX - drag.x, e.clientY - drag.y);
+    if (!drag.active) {
+      if (drag.touch) { if (moved > 10) endDrag(false); return; }
+      if (moved < 6) return;
+      startDrag();
+      if (!drag) return;
+    }
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    placeDragged();
   });
-  $('pages').addEventListener('dragover', (e) => {
-    if (dragId === null) return;
-    e.preventDefault();
-    document.querySelectorAll('.page.over').forEach((c) => c.classList.remove('over'));
-    e.target.closest('.page:not(.dragging)')?.classList.add('over');
-  });
-  $('pages').addEventListener('drop', (e) => {
-    const target = e.target.closest('.page');
-    if (dragId === null || !target) return;
-    e.preventDefault();
-    const at = (id) => pages.findIndex((p) => p.id === id);
-    movePage(at(dragId), at(Number(target.dataset.id)));
-  });
-  $('pages').addEventListener('dragend', () => {
-    dragId = null;
-    document.querySelectorAll('.page').forEach((c) => c.classList.remove('dragging', 'over'));
-  });
+  window.addEventListener('pointerup', (e) => { if (e.pointerId === drag?.pointer) endDrag(true); });
+  window.addEventListener('pointercancel', (e) => { if (e.pointerId === drag?.pointer) endDrag(false); });
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && drag) endDrag(false); });
+  $('pages').addEventListener('touchmove', (e) => { if (drag?.active) e.preventDefault(); }, { passive: false });
+  $('pages').addEventListener('contextmenu', (e) => { if (drag?.touch) e.preventDefault(); });
 
   /* ---------- File inputs, drop, paste ---------- */
 
@@ -249,7 +582,7 @@
     });
   }
 
-  const hasFiles = (e) => dragId === null && e.dataTransfer?.types.includes('Files');
+  const hasFiles = (e) => e.dataTransfer?.types.includes('Files');
   window.addEventListener('dragover', (e) => {
     if (!hasFiles(e)) return;
     e.preventDefault();
@@ -265,7 +598,11 @@
   window.addEventListener('paste', (e) => {
     if (e.clipboardData?.files.length && !$('editor').open) addFiles(e.clipboardData.files);
   });
-  window.addEventListener('beforeunload', (e) => { if (pages.length) e.preventDefault(); });
+  // Only warn when leaving would really lose something.
+  window.addEventListener('beforeunload', (e) => {
+    if (scan && (scan.unsaved || scan.importing || (!canStore && pages.length)) || live.size) e.preventDefault();
+  });
+  document.addEventListener('visibilitychange', () => { if (document.hidden && scan) saveNow(scan); });
 
   /* ---------- Settings panel ---------- */
 
@@ -285,12 +622,11 @@
   $('scrim').addEventListener('click', closePanel);
   window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('editor').open) closePanel(); });
 
-  $('fileName').value = `Scan ${new Date().toLocaleDateString('en-CA')}`;
   $('allEffect').innerHTML = EFFECTS.map(([value, label]) => `<option value="${value}">${label.replace('&', '&amp;')}</option>`).join('')
     + '<option value="" disabled hidden>Mixed</option>';
 
   $('allEffect').addEventListener('change', (e) => {
-    defaultEffect = e.target.value;
+    setDefaultEffect(e.target.value);
     for (const p of pages) {
       if (p.filter === defaultEffect) continue;
       p.filter = defaultEffect;
@@ -302,10 +638,24 @@
     $('allEffect').value = pages.every((p) => p.filter === pages[0].filter) ? pages[0].filter : '';
   }
 
-  for (const id of ['fileName', 'pageSize', 'margin', 'quality']) {
+  function setDefaultEffect(effect) {
+    defaultEffect = effect;
+    Store.saveSettings({ effect });
+  }
+
+  $('fileName').addEventListener('input', () => {
+    scan.name = $('fileName').value.trim();
+    touch();
+    refreshCount();
+  });
+  // The PDF choices are remembered for the next scan.
+  const remembered = Store.settings();
+  if (EFFECTS.some(([value]) => value === remembered.effect)) defaultEffect = remembered.effect;
+  for (const id of ['pageSize', 'margin', 'quality']) {
+    if ([...$(id).options].some((o) => o.value === remembered[id])) $(id).value = remembered[id];
     $(id).addEventListener('input', () => {
-      lastPdf = null;
-      if (!exporting) $('exportState').hidden = true;
+      Store.saveSettings({ [id]: $(id).value });
+      pdfOutdated();
     });
   }
 
@@ -324,10 +674,11 @@
   }
 
   async function exportPdf() {
-    if (exporting || importing || !pages.length) return;
+    if (exporting || !pages.length || scan.importing) return;
     if (lastPdf) { save(lastPdf); return; }
 
     exporting = true;
+    const started = edits;
     refreshCount();
     $('share').hidden = true;
     $('exportState').hidden = false;
@@ -350,10 +701,11 @@
         canvas.width = canvas.height = 0; // free memory early on phones
       }
       const name = title.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').replace(/\.pdf$/i, '') + '.pdf';
-      lastPdf = new File([PdfWriter.build(images, options)], name, { type: 'application/pdf' });
-      save(lastPdf);
-      $('exportText').textContent = `${name} is ready: ${job.length} ${job.length === 1 ? 'page' : 'pages'}, ${formatSize(lastPdf.size)}.`;
-      $('share').hidden = !navigator.canShare?.({ files: [lastPdf] });
+      const pdf = new File([PdfWriter.build(images, options)], name, { type: 'application/pdf' });
+      save(pdf);
+      lastPdf = started === edits ? pdf : null;
+      $('exportText').textContent = `${name} is ready: ${plural(job.length, 'page')}, ${formatSize(pdf.size)}.`;
+      $('share').hidden = !lastPdf || !navigator.canShare?.({ files: [lastPdf] });
     } catch (err) {
       console.error(err);
       $('exportText').textContent = 'The PDF could not be made. Choose "Smaller file" under Quality and try again.';
@@ -383,8 +735,8 @@
   $('effects').innerHTML = EFFECTS.map(([value, label]) =>
     `<button type="button" data-effect="${value}"><canvas width="1" height="1"></canvas>${label.replace('&', '&amp;')}</button>`).join('');
 
-  async function openEditor(index) {
-    if (!$('editor').open) { ed.tab = 'effect'; $('editor').showModal(); }
+  async function openEditor(index, tab = 'effect') {
+    if (!$('editor').open) { ed.tab = tab; $('editor').showModal(); }
     const load = ++ed.load;
     ed.index = index;
     ed.page = pages[index];
@@ -419,7 +771,10 @@
 
   function showTab(tab) {
     // Leaving the crop view applies the new corners.
-    if (ed.tab === 'crop' && tab !== 'crop' && ed.source) reflatten();
+    if (ed.tab === 'crop' && tab !== 'crop' && ed.source) {
+      edgesChecked();
+      reflatten();
+    }
     if (tab !== ed.tab) resetZoom();
     ed.tab = tab;
     ed.points = null;
@@ -431,6 +786,14 @@
     }
     $('stage').classList.toggle('cropping', tab === 'crop');
     draw();
+  }
+
+  /* Moving on from the crop view means the outline was fine. */
+  function edgesChecked() {
+    if (!ed.page.check) return;
+    ed.page.check = false;
+    markBusy(ed.page);
+    touch();
   }
 
   function draw() {
@@ -575,7 +938,7 @@
       Object.assign(p, { filter, brightness, contrast });
       refreshThumb(p);
     }
-    defaultEffect = filter;
+    setDefaultEffect(filter);
     syncAllEffect();
     toast(`Look applied to all ${pages.length} pages.`);
   });
@@ -616,7 +979,10 @@
 
   $('edPrev').addEventListener('click', () => openEditor(ed.index - 1));
   $('edNext').addEventListener('click', () => openEditor(ed.index + 1));
-  $('edDone').addEventListener('click', () => $('editor').close());
+  $('edDone').addEventListener('click', () => {
+    if (ed.tab === 'crop' && ed.source) edgesChecked();
+    $('editor').close();
+  });
   $('editor').addEventListener('close', () => {
     ed.load++;
     ed.source = ed.flat = null;
@@ -642,6 +1008,7 @@
     $('cropApply').disabled = marking;
     $('cropNote').textContent = marking
       ? `Tap a corner of the sheet: ${ed.points.length} of 4 done.`
+      : ed.page.check ? 'These edges may be off. Drag a corner or a side to fix them, or tap 4 corners.'
       : 'Drag a corner or a side onto the sheet’s edge.';
     if (marking) return;
 
@@ -660,6 +1027,7 @@
   function tryCorners(next) {
     if (!Imaging.isConvex(next)) return; // corners must not cross
     ed.page.corners = next;
+    ed.page.check = false;
     drawCorners();
   }
 
@@ -769,7 +1137,7 @@
   function addPoint(p) {
     ed.points.push(p);
     if (ed.points.length === 4) {
-      const quad = Imaging.orderCorners(ed.points);
+      const quad = EdgeFinder.orderCorners(ed.points);
       if (Imaging.isConvex(quad)) {
         setCorners(quad);
         return;
@@ -795,17 +1163,18 @@
     if (ed.points) { e.preventDefault(); stopMarking(); }
   });
 
-  function setCorners(next) {
+  function setCorners(next, check = false) {
     ed.points = null;
     ed.page.corners = next;
+    ed.page.check = check;
     drawCorners();
     refreshThumb(ed.page);
   }
   $('cropAuto').addEventListener('click', () => {
     if (!ed.source) return;
     const found = Imaging.detectPage(ed.source);
-    setCorners(found);
-    if (found.every((c) => c.x % 1 === 0 && c.y % 1 === 0)) toast('No clear page edges found. Drag the corners to set them.');
+    setCorners(found.corners, !found.sure);
+    if (!found.found) toast('No clear page edges found. Drag the corners to set them.');
   });
   $('cropFull').addEventListener('click', () => setCorners(Imaging.fullFrame()));
 
@@ -821,8 +1190,9 @@
     // Order the halves left to right as the rotated page is seen.
     if (ed.page.rotation === 1 || ed.page.rotation === 2) halves = halves.reverse();
     const copy = (quad) => quad.map((c) => ({ ...c }));
-    const second = { ...ed.page, id: nextId++, corners: copy(halves[1]), thumb: '' };
+    const second = { ...ed.page, id: Store.newId(), corners: copy(halves[1]), check: false, thumb: '', thumbBlob: null, thumbSaved: null };
     ed.page.corners = copy(halves[0]);
+    ed.page.check = false;
     pages.splice(ed.index + 1, 0, second);
     orderChanged();
     refreshThumb(ed.page);
@@ -831,5 +1201,5 @@
     toast(`Split into pages ${ed.index + 1} and ${ed.index + 2}.`);
   });
 
-  renderPages();
+  const ready = start();
 })();
